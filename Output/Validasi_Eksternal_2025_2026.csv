@@ -1,0 +1,4 @@
+Periode,N_Minggu,Minggu_Awal,Minggu_Akhir,Kode_Indikator,Indikator,Aktual_TBC07,Prediksi_Hybrid,Selisih_Kasus,APE_Persen,Sumber_File
+Januari–Desember 2025,52,2025-01-05,2025-12-28,1,Jumlah seluruh terduga TBC,7316,6119.44,1196.56,16.36,Kab_Bintan_TERDUGA_Januari-Desember_2025.xlsx
+Januari–Agustus 2026,35,2026-01-04,2026-08-30,1,Jumlah seluruh terduga TBC,3341,4228.15,-887.15,26.55,Kab_Bintan_TERDUGA_Januari-Agustus_2026.xlsx
+Akumulasi Jan 2025–Agu 2026,87,2025-01-05,2026-08-30,1,Jumlah seluruh terduga TBC,10657,10347.59,309.41,2.9,Gabungan TBC.07 (2025 & 2026)

@@ -1,0 +1,821 @@
+import os
+import warnings
+import numpy as np
+import pandas as pd
+import matplotlib
+matplotlib.use("Agg")                       # non-interactive backend untuk server
+import matplotlib.pyplot as plt
+import matplotlib.gridspec as gridspec
+from scipy.optimize import minimize, differential_evolution
+from scipy.stats  import norm
+
+warnings.filterwarnings("ignore")
+
+# ─────────────────────────────────────────────────────────────────────────────
+# KONFIGURASI
+# ─────────────────────────────────────────────────────────────────────────────
+
+INPUT_FILE   = r"C:\Users\AK\Downloads\Coding\Final_Dataset_TB_Bintan_Weekly.xlsx"
+SHEET_NAME   = "Data_Mingguan_TB"
+OUTPUT_CSV   = r"C:\Users\AK\Downloads\Coding\Output\Dataset_Ready_for_Hybrid.csv"
+OUTPUT_PLOT1 = r"C:\Users\AK\Downloads\Coding\Output\Plot_1_Stationarity_Analysis.png"
+OUTPUT_PLOT2 = r"C:\Users\AK\Downloads\Coding\Output\Plot_2_ARIMA_Results.png"
+
+# Warna konsisten untuk semua plot
+WARNA_ACTUAL  = "#1F4E79"   # Biru tua — data aktual
+WARNA_PRED    = "#E74C3C"   # Merah — prediksi ARIMA
+WARNA_RESID   = "#27AE60"   # Hijau — residual
+WARNA_DIFF    = "#8E44AD"   # Ungu — data setelah differencing
+WARNA_GRID    = "#ECEFF1"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# BAGIAN 1 — MUAT DAN PERSIAPKAN DATA
+# ─────────────────────────────────────────────────────────────────────────────
+
+print("\n" + "█" * 65)
+print("  PIPELINE ARIMA — TB KABUPATEN BINTAN 2021–2024")
+print("█" * 65)
+
+print("\n[1/7] Memuat dataset...")
+
+df = pd.read_excel(INPUT_FILE, sheet_name=SHEET_NAME, parse_dates=["Week_End"])
+
+# Pastikan indeks bertipe datetime
+df = df.set_index("Week_End")
+df.index = pd.to_datetime(df.index)
+
+# Hanya gunakan data 2021–2024 (buang data 2025 jika ada)
+df = df[df.index.year.isin([2021, 2022, 2023, 2024])].copy()
+df = df.sort_index()
+
+print(f"   ✓ Jumlah minggu     : {len(df)} minggu")
+print(f"   ✓ Rentang tanggal   : {df.index.min().date()} s/d {df.index.max().date()}")
+print(f"   ✓ Kolom tersedia    : {list(df.columns)}")
+
+# Seri target utama
+y      = df["Total_TB_Cases"].values.astype(float)
+n_obs  = len(y)
+tanggal = df.index
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# BAGIAN 2 — UJI STASIONARITAS (AUGMENTED DICKEY-FULLER)
+# ─────────────────────────────────────────────────────────────────────────────
+
+print("\n[2/7] Uji Stasionaritas — Augmented Dickey-Fuller (ADF)...")
+print("─" * 65)
+
+def hitung_acf(x, n_lag):
+    """Menghitung AutoCorrelation Function (ACF) secara manual."""
+    x_dm = x - np.mean(x)
+    var  = np.sum(x_dm**2) / len(x)
+    acf_vals = np.zeros(n_lag + 1)
+    for lag in range(n_lag + 1):
+        acf_vals[lag] = np.mean(x_dm[:len(x)-lag] * x_dm[lag:]) / var if var > 0 else 0
+    return acf_vals
+
+
+def hitung_pacf(x, n_lag):
+    """Menghitung Partial ACF menggunakan algoritma Yule-Walker."""
+    pacf_vals = np.zeros(n_lag + 1)
+    pacf_vals[0] = 1.0
+    acf = hitung_acf(x, n_lag)
+    for m in range(1, n_lag + 1):
+        # Bangun matriks Toeplitz dari ACF
+        R = np.array([[acf[abs(i-j)] for j in range(m)] for i in range(m)])
+        r = acf[1:m+1]
+        try:
+            phi = np.linalg.solve(R, r)
+            pacf_vals[m] = phi[-1]
+        except np.linalg.LinAlgError:
+            pacf_vals[m] = 0
+    return pacf_vals
+
+
+def adf_test(y, maxlag=None, judul_seri="Seri"):
+    """
+    Augmented Dickey-Fuller Test dengan konstanta (kasus paling umum).
+
+    Persamaan regresi:
+        Δy_t = α + γ·y_{t-1} + Σβ_i·Δy_{t-i} + ε_t
+
+    H₀: γ = 0  → terdapat unit root → seri TIDAK stasioner
+    H₁: γ < 0  → tidak ada unit root → seri STASIONER
+
+    Jika p-value < 0.05 → TOLAK H₀ → data STASIONER ✓
+    Jika p-value ≥ 0.05 → GAGAL TOLAK H₀ → data TIDAK STASIONER → perlu differencing
+
+    Parameter output:
+        stat   : statistik uji τ (tau)
+        pvalue : probabilitas mendapatkan nilai τ seekstrem ini jika H₀ benar
+        lag    : jumlah lag yang digunakan
+        n_obs  : jumlah observasi yang digunakan
+    """
+    n = len(y)
+
+    # Pilih jumlah lag optimal menggunakan kriteria AIC
+    if maxlag is None:
+        maxlag = int(np.ceil(12 * (n / 100) ** 0.25))   # aturan Schwert (1989)
+
+    # Bangun variabel regresi
+    dy  = np.diff(y)                   # Δy_t
+    best_aic = np.inf
+    best_lag = 0
+
+    for k in range(0, maxlag + 1):
+        n_eff = n - k - 1
+        if n_eff < 10:
+            break
+        # Susun matriks desain X = [1, y_{t-1}, Δy_{t-1}, ..., Δy_{t-k}]
+        X_cols = [np.ones(n_eff), y[k:n-1]]
+        for i in range(1, k + 1):
+            X_cols.append(dy[k-i:n-1-i])
+        X   = np.column_stack(X_cols)
+        dy_t = dy[k:]
+        # OLS
+        try:
+            b, _, _, _ = np.linalg.lstsq(X, dy_t, rcond=None)
+            resid = dy_t - X @ b
+            s2    = np.sum(resid**2) / (n_eff - X.shape[1])
+            # AIC = n*log(MSE) + 2*k
+            aic_k = n_eff * np.log(s2) + 2 * (k + 2)
+            if aic_k < best_aic:
+                best_aic = aic_k
+                best_lag = k
+        except Exception:
+            continue
+
+    # Fit ulang dengan lag terbaik
+    k    = best_lag
+    n_eff = n - k - 1
+    X_cols = [np.ones(n_eff), y[k:n-1]]
+    for i in range(1, k + 1):
+        X_cols.append(dy[k-i:n-1-i])
+    X    = np.column_stack(X_cols)
+    dy_t = dy[k:]
+
+    b, _, _, _ = np.linalg.lstsq(X, dy_t, rcond=None)
+    resid   = dy_t - X @ b
+    s2      = np.sum(resid**2) / (n_eff - X.shape[1])
+    XtX_inv = np.linalg.pinv(X.T @ X)
+    se      = np.sqrt(s2 * np.diag(XtX_inv))
+    tau     = b[1] / se[1]          # statistik uji: koefisien y_{t-1}
+
+    # ── Pendekatan p-value menggunakan respons surface MacKinnon (1994) ──
+    # Koefisien respons untuk kasus dengan konstanta (no trend)
+    # Sumber: MacKinnon (1994) Table 4, kolom nc=1
+    # Kuantil → (β∞, β1, β2)
+    QUANTILE_COEFS = {
+        0.01 : (-3.4336, -5.9990, -29.25),
+        0.025: (-3.1194, -4.152,  -14.11),
+        0.05 : (-2.8621, -2.738,   -8.36),
+        0.10 : (-2.5671, -1.438,   -4.48),
+        0.20 : (-2.2282, -0.721,   -1.70),
+        0.50 : (-1.6219,  0.336,    0.77),
+        0.90 : (-0.6213,  1.680,    3.41),
+    }
+
+    def cv_at_n(n_obs, coefs):
+        """Hitung nilai kritis pada ukuran sampel n_obs."""
+        b0, b1, b2 = coefs
+        return b0 + b1/n_obs + b2/(n_obs**2)
+
+    # Bangun tabel (tau_q, q) untuk interpolasi
+    taus = sorted([(cv_at_n(n_eff, c), q) for q, c in QUANTILE_COEFS.items()])
+    tau_vals = [t for t, _ in taus]
+    q_vals   = [q for _, q in taus]
+
+    # Interpolasi / ekstrapolasi p-value dari tau
+    pvalue = np.interp(tau, tau_vals, q_vals)
+    pvalue = float(np.clip(pvalue, 0.001, 0.999))
+
+    # Nilai kritis pada n_eff
+    crit_1pct = cv_at_n(n_eff, QUANTILE_COEFS[0.01])
+    crit_5pct = cv_at_n(n_eff, QUANTILE_COEFS[0.05])
+    crit_10pct= cv_at_n(n_eff, QUANTILE_COEFS[0.10])
+
+    return {
+        "stat"     : round(tau,   4),
+        "pvalue"   : round(pvalue, 4),
+        "lag"      : k,
+        "n_obs"    : n_eff,
+        "crit_1pct": round(crit_1pct,  4),
+        "crit_5pct": round(crit_5pct,  4),
+        "crit_10pct":round(crit_10pct, 4),
+    }
+
+
+def cetak_hasil_adf(hasil, judul="Data Original"):
+    print(f"\n  ┌─ Uji ADF: {judul} {'─'*(40-len(judul))}┐")
+    print(f"  │  Statistik Uji (τ)     : {hasil['stat']:<10}          │")
+    print(f"  │  p-value               : {hasil['pvalue']:<10}          │")
+    print(f"  │  Lag yang digunakan    : {hasil['lag']:<10}          │")
+    print(f"  │  Jumlah observasi      : {hasil['n_obs']:<10}          │")
+    print(f"  │  Nilai Kritis 1%       : {hasil['crit_1pct']:<10}          │")
+    print(f"  │  Nilai Kritis 5%       : {hasil['crit_5pct']:<10}          │")
+    print(f"  │  Nilai Kritis 10%      : {hasil['crit_10pct']:<10}          │")
+    if hasil['pvalue'] < 0.05:
+        print(f"  │  Keputusan : ✅ TOLAK H₀ → Data STASIONER (p < 0.05) │")
+    else:
+        print(f"  │  Keputusan : ❌ GAGAL TOLAK H₀ → TIDAK STASIONER      │")
+    print(f"  └{'─'*55}┘")
+
+
+# ── Uji pada data original ─────────────────────────────────────────────────
+hasil_adf_orig = adf_test(y, judul_seri="Total_TB_Cases")
+cetak_hasil_adf(hasil_adf_orig, "Data Original (d=0)")
+
+"""
+INTERPRETASI P-VALUE ADF:
+─────────────────────────────────────────────────────────────────────────────
+• p-value adalah probabilitas memperoleh statistik uji (τ) seekstrem nilai
+  yang diamati, JIKA hipotesis nol (H₀: unit root ada) benar.
+
+• Aturan keputusan:
+    ✅ p-value < 0.05 → Tolak H₀ → Data STASIONER (aman untuk ARIMA tanpa differencing)
+    ❌ p-value ≥ 0.05 → Gagal Tolak H₀ → Data TIDAK STASIONER → Perlu differencing (d ≥ 1)
+
+• Contoh: Jika τ = -4.57 dan nilai kritis 5% = -2.88:
+    τ lebih kecil dari nilai kritis → Tolak H₀ → STASIONER.
+    p-value ≈ 0.0002 → Hanya ada peluang 0.02% data sesungguhnya non-stasioner.
+─────────────────────────────────────────────────────────────────────────────
+"""
+
+# ── Tentukan d berdasarkan ADF ─────────────────────────────────────────────
+if hasil_adf_orig["pvalue"] < 0.05:
+    d_optimal = 0
+    y_stasioner = y.copy()
+    print(f"\n  → d = 0 (data sudah stasioner, tidak perlu differencing)")
+else:
+    # Uji pada first-difference
+    y_diff1 = np.diff(y)
+    hasil_adf_diff = adf_test(y_diff1, judul_seri="First Difference")
+    cetak_hasil_adf(hasil_adf_diff, "First Difference (d=1)")
+    if hasil_adf_diff["pvalue"] < 0.05:
+        d_optimal = 1
+        y_stasioner = y_diff1
+        print(f"\n  → d = 1 (stasioner setelah 1× differencing)")
+    else:
+        d_optimal = 2
+        y_stasioner = np.diff(y, 2)
+        print(f"\n  → d = 2 (memerlukan 2× differencing)")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# BAGIAN 3 — AUTO-ARIMA (Grid Search dengan AIC)
+# ─────────────────────────────────────────────────────────────────────────────
+
+print("\n[3/7] Auto-ARIMA — Grid Search (p, d, q)...")
+print("─" * 65)
+
+def arma_neg_loglik(params, w, p, q):
+    """
+    Negative conditional log-likelihood ARMA(p,q).
+
+    Model:   w_t = μ + Σ φ_i·w_{t-i} + Σ θ_j·ε_{t-j} + ε_t
+    Di mana: w = seri setelah differencing d kali
+             φ = koefisien AR (Autoregressive)
+             θ = koefisien MA (Moving Average)
+             ε = inovasi / residual satu langkah ke depan
+    """
+    n   = len(w)
+    mu  = params[0]
+    phi = params[1:p+1]
+    theta = params[p+1:p+q+1]
+    m   = max(p, q, 1)
+
+    eps = np.zeros(n)
+    for t in range(m, n):
+        val = mu
+        for i in range(p):
+            val += phi[i] * w[t-i-1]
+        for j in range(q):
+            val += theta[j] * eps[t-j-1]
+        eps[t] = w[t] - val
+
+    eps_eff = eps[m:]
+    if len(eps_eff) == 0:
+        return 1e12
+    sigma2 = np.mean(eps_eff**2)
+    if sigma2 <= 1e-10:
+        return 1e12
+    n_eff  = len(eps_eff)
+    return n_eff / 2.0 * np.log(sigma2)      # ∝ -log_likelihood
+
+
+def fit_arima(y_full, p, d, q, verbose=False):
+    """
+    Estimasi ARIMA(p,d,q) dengan conditional Maximum Likelihood.
+    Mengembalikan dict berisi parameter, AIC, fitted values, dan residual.
+    """
+    # 1. Differencing d kali
+    w = np.diff(y_full, d) if d > 0 else y_full.copy()
+    n_params = 1 + p + q
+
+    # 2. Inisialisasi awal parameter
+    x0     = np.zeros(n_params)
+    x0[0]  = np.mean(w)
+
+    # 3. Optimisasi L-BFGS-B (efisien untuk masalah berdimensi rendah)
+    hasil_opt = minimize(
+        arma_neg_loglik, x0, args=(w, p, q),
+        method="L-BFGS-B",
+        options={"maxiter": 2000, "ftol": 1e-12, "gtol": 1e-8},
+    )
+
+    if not hasil_opt.success and hasil_opt.fun > 1e11:
+        return None
+
+    params  = hasil_opt.x
+    nll     = hasil_opt.fun                        # negative log-likelihood
+    aic     = 2 * n_params + 2 * nll              # AIC = 2k + 2·(-LL)
+    bic     = n_params * np.log(len(w)) + 2 * nll # BIC = k·ln(n) + 2·(-LL)
+
+    # 4. Hitung fitted values pada seri diferensial (w)
+    mu    = params[0]
+    phi   = params[1:p+1]
+    theta = params[p+1:p+q+1]
+    m     = max(p, q, 1)
+
+    n_w   = len(w)
+    eps   = np.zeros(n_w)
+    w_fit = np.full(n_w, np.nan)
+
+    for t in range(m, n_w):
+        val = mu
+        for i in range(p):
+            val += phi[i] * w[t-i-1]
+        for j in range(q):
+            val += theta[j] * eps[t-j-1]
+        w_fit[t] = val
+        eps[t]   = w[t] - val
+
+    # 5. Kembalikan ke skala original (undo differencing)
+    #    Jika d=0: ỹ = w_fit  (tidak ada perubahan)
+    #    Jika d=1: ỹ_t = y_{t-1} + w_fit_t
+    #    Jika d=2: dua tahap
+    if d == 0:
+        y_fit = w_fit.copy()
+        y_residual = y_full - y_fit
+    elif d == 1:
+        y_fit = np.full(len(y_full), np.nan)
+        for t in range(m + 1, len(y_full)):
+            y_fit[t] = y_full[t-1] + w_fit[t-1]
+        y_residual = y_full - y_fit
+    else:  # d == 2
+        y_fit = np.full(len(y_full), np.nan)
+        for t in range(m + 2, len(y_full)):
+            # Rekonstruksi dari second difference
+            y_fit[t] = 2*y_full[t-1] - y_full[t-2] + w_fit[t-2]
+        y_residual = y_full - y_fit
+
+    return {
+        "p": p, "d": d, "q": q,
+        "params": params,
+        "aic": round(aic, 3),
+        "bic": round(bic, 3),
+        "nll": round(nll, 3),
+        "w": w,
+        "w_fit": w_fit,
+        "y_fit": y_fit,
+        "y_residual": y_residual,
+        "eps": eps,
+        "mu": round(mu, 4),
+        "phi": [round(v, 4) for v in phi],
+        "theta": [round(v, 4) for v in theta],
+        "sigma2": round(float(np.nanvar(eps[m:])), 4),
+    }
+
+
+# ── Jalankan Grid Search ───────────────────────────────────────────────────
+P_RANGE = range(0, 5)    # order AR: 0..4
+Q_RANGE = range(0, 5)    # order MA: 0..4
+D_FIXED = d_optimal      # ditentukan dari uji ADF
+
+print(f"  Mencari kombinasi ARIMA(p, d={D_FIXED}, q) terbaik...")
+print(f"  Grid: p ∈ {list(P_RANGE)}, q ∈ {list(Q_RANGE)}")
+
+semua_model = []
+n_total = len(P_RANGE) * len(Q_RANGE)
+n_done  = 0
+
+for p in P_RANGE:
+    for q in Q_RANGE:
+        if p == 0 and q == 0:
+            n_done += 1
+            continue
+        try:
+            m = fit_arima(y, p, D_FIXED, q)
+            if m is not None:
+                semua_model.append(m)
+        except Exception:
+            pass
+        n_done += 1
+        if n_done % 5 == 0:
+            print(f"    Progress: {n_done}/{n_total} kombinasi diuji...", end="\r")
+
+# Urutkan berdasarkan AIC (semakin kecil semakin baik)
+semua_model.sort(key=lambda x: x["aic"])
+
+print(f"\n\n  Top 10 Model berdasarkan AIC:")
+print(f"  {'Model':<15} {'AIC':>10} {'BIC':>10}")
+print(f"  {'─'*35}")
+for m in semua_model[:10]:
+    print(f"  ARIMA({m['p']},{m['d']},{m['q']})      {m['aic']:>10.3f} {m['bic']:>10.3f}")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# BAGIAN 4 — FIT MODEL TERBAIK
+# ─────────────────────────────────────────────────────────────────────────────
+
+print(f"\n[4/7] Melatih Model ARIMA Terbaik...")
+print("─" * 65)
+
+model_terbaik = semua_model[0]
+p_opt = model_terbaik["p"]
+d_opt = model_terbaik["d"]
+q_opt = model_terbaik["q"]
+
+print(f"""
+  ╔══════════════════════════════════════════════════════════╗
+  ║   MODEL TERPILIH : ARIMA({p_opt}, {d_opt}, {q_opt})                          ║
+  ╠══════════════════════════════════════════════════════════╣
+  ║   AIC    : {model_terbaik['aic']:<10}                                ║
+  ║   BIC    : {model_terbaik['bic']:<10}                                ║
+  ║   μ (mean/intersep)  : {model_terbaik['mu']:<10}                    ║
+  ║   φ (AR koefisien)   : {str(model_terbaik['phi']):<35}║
+  ║   θ (MA koefisien)   : {str(model_terbaik['theta']):<35}║
+  ║   σ² (varians error) : {model_terbaik['sigma2']:<10}                ║
+  ╚══════════════════════════════════════════════════════════╝
+""")
+
+"""
+INTERPRETASI PARAMETER (p, d, q):
+─────────────────────────────────────────────────────────────────────────────
+• p (AR order) : Jumlah lag HISTORIS y yang digunakan sebagai prediktor.
+    ARIMA(3,...) berarti: y_t dipengaruhi oleh y_{t-1}, y_{t-2}, y_{t-3}.
+    → Menangkap "memori" jangka pendek dari kasus TB minggu-minggu sebelumnya.
+
+• d (differencing): Berapa kali seri di-difference agar stasioner.
+    d=0 → data sudah stasioner (dikonfirmasi ADF).
+    d=1 → seri asli non-stasioner; Δy_t = y_t - y_{t-1} digunakan.
+    d=2 → diperlukan second difference (jarang dalam data kesehatan).
+
+• q (MA order) : Jumlah lag dari ERROR (inovasi) sebelumnya yang digunakan.
+    ARIMA(...,3) berarti: model mengkoreksi diri menggunakan ε_{t-1}, ε_{t-2},
+    ε_{t-3} — yaitu kesalahan prediksi dari tiga minggu sebelumnya.
+    → Memungkinkan model menangkap "kejutan" (shock) yang mempengaruhi TB.
+
+• AIC (Akaike Information Criterion): Ukuran kebaikan model yang menghukum
+    kompleksitas berlebihan. AIC lebih rendah = model lebih baik.
+    AIC = 2k - 2·log(L), di mana k = jumlah parameter, L = likelihood.
+─────────────────────────────────────────────────────────────────────────────
+"""
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# BAGIAN 5 — EKSTRAKSI RESIDUAL
+# ─────────────────────────────────────────────────────────────────────────────
+
+print("[5/7] Mengekstrak Residual...")
+print("─" * 65)
+
+"""
+FORMULA RESIDUAL:
+─────────────────────────────────────────────────────────────────────────────
+  Residual_t = Aktual_t − Prediksi_ARIMA_t
+
+  Residual inilah yang akan dipelajari oleh GRU pada tahap berikutnya.
+  Jika ARIMA bekerja sempurna, residual seharusnya menyerupai white noise
+  (tidak ada pola tersisa). Namun jika terdapat pola non-linear (musiman,
+  non-stasioner, atau kompleks), GRU akan belajar dari pola tersebut.
+─────────────────────────────────────────────────────────────────────────────
+"""
+
+y_fit      = model_terbaik["y_fit"]
+y_residual = model_terbaik["y_residual"]   # = y - y_fit
+
+# Tambahkan ke DataFrame utama
+df["ARIMA_Predicted"] = y_fit
+df["Residual"]        = y_residual
+
+# Hitung metrik evaluasi (hanya pada observasi yang memiliki fitted value)
+mask_valid = ~np.isnan(y_fit)
+y_actual_valid = y[mask_valid]
+y_fit_valid    = y_fit[mask_valid]
+residual_valid = y_residual[mask_valid]
+
+MAE  = np.mean(np.abs(residual_valid))
+RMSE = np.sqrt(np.mean(residual_valid**2))
+MAPE = np.mean(np.abs(residual_valid / np.maximum(y_actual_valid, 1))) * 100
+SS_res = np.sum(residual_valid**2)
+SS_tot = np.sum((y_actual_valid - np.mean(y_actual_valid))**2)
+R2   = 1 - SS_res / SS_tot
+
+print(f"  ╔══════════════════════════════════════════╗")
+print(f"  ║   METRIK EVALUASI IN-SAMPLE ARIMA        ║")
+print(f"  ╠══════════════════════════════════════════╣")
+print(f"  ║   MAE   : {MAE:>10.4f} kasus/minggu        ║")
+print(f"  ║   RMSE  : {RMSE:>10.4f} kasus/minggu        ║")
+print(f"  ║   MAPE  : {MAPE:>10.4f} %                   ║")
+print(f"  ║   R²    : {R2:>10.4f}                       ║")
+print(f"  ╚══════════════════════════════════════════╝")
+
+print(f"\n  Statistik Residual:")
+print(f"    Mean      : {np.nanmean(y_residual):.4f}  (idealnya ≈ 0)")
+print(f"    Std Dev   : {np.nanstd(y_residual):.4f}")
+print(f"    Min       : {np.nanmin(y_residual):.4f}")
+print(f"    Max       : {np.nanmax(y_residual):.4f}")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# BAGIAN 6 — VISUALISASI
+# ─────────────────────────────────────────────────────────────────────────────
+
+print("\n[6/7] Membuat Visualisasi...")
+print("─" * 65)
+
+FONT_JUDUL  = {"fontsize": 13, "fontweight": "bold", "color": "#1F4E79"}
+FONT_LABEL  = {"fontsize": 10, "color": "#333333"}
+FONT_TICK   = {"labelsize": 8}
+
+def style_ax(ax, judul, xlabel="", ylabel=""):
+    ax.set_title(judul, **FONT_JUDUL, pad=10)
+    ax.set_xlabel(xlabel, **FONT_LABEL)
+    ax.set_ylabel(ylabel, **FONT_LABEL)
+    ax.tick_params(**FONT_TICK)
+    ax.set_facecolor(WARNA_GRID)
+    ax.grid(True, alpha=0.6, color="white", linewidth=0.8)
+    for spine in ax.spines.values():
+        spine.set_color("#CCCCCC")
+
+
+# ════════════════════════════════════════════════════════════════
+# PLOT 1 — Analisis Stasionaritas
+# ════════════════════════════════════════════════════════════════
+
+fig1 = plt.figure(figsize=(16, 10))
+fig1.patch.set_facecolor("#F8F9FA")
+gs1  = gridspec.GridSpec(2, 2, figure=fig1, hspace=0.42, wspace=0.32)
+
+# ── 1a. Deret Waktu Original ───────────────────────────────────
+ax1a = fig1.add_subplot(gs1[0, :])
+ax1a.fill_between(tanggal, 0, y, alpha=0.15, color=WARNA_ACTUAL)
+ax1a.plot(tanggal, y, color=WARNA_ACTUAL, linewidth=1.5, label="Kasus TB Mingguan")
+ax1a.axhline(np.mean(y), color="orange", linewidth=1.5, linestyle="--",
+             label=f"Rata-rata = {np.mean(y):.1f}")
+
+# Beri shading per tahun
+for t_start, t_end, lbl in [
+    (pd.Timestamp("2021-01-01"), pd.Timestamp("2021-12-31"), "2021"),
+    (pd.Timestamp("2022-01-01"), pd.Timestamp("2022-12-31"), "2022"),
+    (pd.Timestamp("2023-01-01"), pd.Timestamp("2023-12-31"), "2023"),
+    (pd.Timestamp("2024-01-01"), pd.Timestamp("2024-12-31"), "2024"),
+]:
+    alpha = 0.04 if lbl in ["2021", "2023"] else 0.0
+    ax1a.axvspan(t_start, t_end, alpha=alpha, color="gray")
+    ax1a.text(t_start + (t_end - t_start)/2, ax1a.get_ylim()[0] if ax1a.get_ylim()[0] > 0 else 5,
+              lbl, ha="center", fontsize=9, color="gray", style="italic")
+
+style_ax(ax1a, f"Deret Waktu: Total Kasus TB Mingguan (n = {n_obs} minggu)",
+         ylabel="Jumlah Kasus")
+ax1a.legend(fontsize=9, loc="upper left")
+
+# Tambahkan anotasi hasil ADF
+adf_text = (
+    f"ADF Test (d=0):\n"
+    f"τ = {hasil_adf_orig['stat']:.4f}\n"
+    f"p-value = {hasil_adf_orig['pvalue']:.4f}\n"
+    f"{'✅ Stasioner' if hasil_adf_orig['pvalue'] < 0.05 else '❌ Non-stasioner'}"
+)
+ax1a.text(0.01, 0.97, adf_text, transform=ax1a.transAxes,
+          fontsize=8.5, verticalalignment="top",
+          bbox=dict(boxstyle="round,pad=0.4", facecolor="white", edgecolor="#1F4E79", alpha=0.9))
+
+# ── 1b. ACF (Autocorrelation Function) ────────────────────────
+ax1b = fig1.add_subplot(gs1[1, 0])
+n_lag_plot = 30
+acf_vals = hitung_acf(y, n_lag_plot)
+lags     = np.arange(0, n_lag_plot + 1)
+ci95     = 1.96 / np.sqrt(n_obs)              # interval kepercayaan 95%
+
+ax1b.bar(lags[1:], acf_vals[1:], color=WARNA_ACTUAL, alpha=0.7, width=0.7)
+ax1b.axhline(0,    color="black", linewidth=0.8)
+ax1b.axhline( ci95, color="red", linewidth=1, linestyle="--", label=f"±95% CI (±{ci95:.3f})")
+ax1b.axhline(-ci95, color="red", linewidth=1, linestyle="--")
+style_ax(ax1b, "ACF — Autocorrelation Function", xlabel="Lag (minggu)", ylabel="Korelasi")
+ax1b.set_xlim(-0.5, n_lag_plot + 0.5)
+ax1b.set_ylim(-0.5, 1.05)
+ax1b.legend(fontsize=8)
+
+# ── 1c. PACF (Partial Autocorrelation Function) ────────────────
+ax1c = fig1.add_subplot(gs1[1, 1])
+pacf_vals = hitung_pacf(y, n_lag_plot)
+
+ax1c.bar(lags[1:], pacf_vals[1:], color=WARNA_DIFF, alpha=0.7, width=0.7)
+ax1c.axhline(0,     color="black", linewidth=0.8)
+ax1c.axhline( ci95, color="red", linewidth=1, linestyle="--", label=f"±95% CI (±{ci95:.3f})")
+ax1c.axhline(-ci95, color="red", linewidth=1, linestyle="--")
+style_ax(ax1c, "PACF — Partial Autocorrelation Function", xlabel="Lag (minggu)", ylabel="Korelasi Parsial")
+ax1c.set_xlim(-0.5, n_lag_plot + 0.5)
+ax1c.legend(fontsize=8)
+
+# Anotasi: cara membaca ACF/PACF untuk menentukan p dan q
+acf_note = "ACF: Pola 'ekor panjang' → butuh MA (q)\nPACF: 'Cutoff' tajam di lag-k → AR order = k"
+ax1c.text(0.98, 0.97, acf_note, transform=ax1c.transAxes,
+          fontsize=7.5, va="top", ha="right",
+          bbox=dict(boxstyle="round,pad=0.3", facecolor="lightyellow", edgecolor="orange", alpha=0.9))
+
+fig1.suptitle(
+    f"ANALISIS STASIONARITAS — Kasus TB Mingguan Kab. Bintan 2021–2024\n"
+    f"ADF: τ = {hasil_adf_orig['stat']}, p-value = {hasil_adf_orig['pvalue']} "
+    f"→ {'STASIONER (d=0)' if hasil_adf_orig['pvalue'] < 0.05 else 'NON-STASIONER'}",
+    fontsize=14, fontweight="bold", color="#1F4E79", y=1.01
+)
+
+fig1.savefig(OUTPUT_PLOT1, dpi=150, bbox_inches="tight", facecolor="#F8F9FA")
+plt.close(fig1)
+print(f"   ✓ Plot 1 disimpan: {OUTPUT_PLOT1}")
+
+
+# ════════════════════════════════════════════════════════════════
+# PLOT 2 — Hasil ARIMA & Residual
+# ════════════════════════════════════════════════════════════════
+
+fig2 = plt.figure(figsize=(16, 14))
+fig2.patch.set_facecolor("#F8F9FA")
+gs2  = gridspec.GridSpec(3, 2, figure=fig2, hspace=0.45, wspace=0.32)
+
+# ── 2a. Actual vs ARIMA Predicted (full series) ────────────────
+ax2a = fig2.add_subplot(gs2[0, :])
+ax2a.plot(tanggal, y, color=WARNA_ACTUAL, linewidth=1.6, label="Aktual", alpha=0.9, zorder=3)
+ax2a.plot(tanggal, y_fit, color=WARNA_PRED, linewidth=1.4, linestyle="--",
+          label=f"Prediksi ARIMA({p_opt},{d_opt},{q_opt})", alpha=0.9, zorder=4)
+ax2a.fill_between(tanggal, y, y_fit, where=~np.isnan(y_fit),
+                  alpha=0.12, color="gray", label="Area Residual")
+
+# Tandai puncak kasus
+idx_max = np.argmax(y)
+ax2a.annotate(f"Puncak: {int(y[idx_max])} kasus\n({tanggal[idx_max].strftime('%d %b %Y')})",
+              xy=(tanggal[idx_max], y[idx_max]),
+              xytext=(tanggal[idx_max] - pd.Timedelta(weeks=20), y[idx_max] * 0.85),
+              arrowprops=dict(arrowstyle="->", color="#555"),
+              fontsize=8.5, bbox=dict(boxstyle="round", fc="white", ec="#1F4E79", alpha=0.8))
+
+style_ax(ax2a, f"Aktual vs Prediksi ARIMA({p_opt},{d_opt},{q_opt})",
+         ylabel="Jumlah Kasus TB per Minggu")
+ax2a.legend(fontsize=9.5, loc="upper left")
+
+# Kotak metrik evaluasi
+metrik_txt = (f"MAE  = {MAE:.2f}\nRMSE = {RMSE:.2f}\n"
+              f"MAPE = {MAPE:.2f}%\nR²   = {R2:.4f}")
+ax2a.text(0.99, 0.97, metrik_txt, transform=ax2a.transAxes,
+          fontsize=9, va="top", ha="right", family="monospace",
+          bbox=dict(boxstyle="round,pad=0.5", facecolor="white", edgecolor="#E74C3C", alpha=0.9))
+
+# ── 2b. Scatter Plot: Aktual vs Prediksi ──────────────────────
+ax2b = fig2.add_subplot(gs2[1, 0])
+scatter_mask = ~np.isnan(y_fit)
+ax2b.scatter(y[scatter_mask], y_fit[scatter_mask],
+             alpha=0.5, color=WARNA_PRED, edgecolors="white", s=30, linewidths=0.5)
+# Garis identitas (prediksi sempurna)
+lim_min = min(y[scatter_mask].min(), np.nanmin(y_fit)) * 0.9
+lim_max = max(y[scatter_mask].max(), np.nanmax(y_fit)) * 1.05
+ax2b.plot([lim_min, lim_max], [lim_min, lim_max], "k--", linewidth=1.2, label="Ideal (y=x)")
+style_ax(ax2b, "Aktual vs Prediksi (Scatter)", xlabel="Nilai Aktual", ylabel="Nilai Prediksi")
+ax2b.set_xlim(lim_min, lim_max)
+ax2b.set_ylim(lim_min, lim_max)
+ax2b.legend(fontsize=8.5)
+ax2b.text(0.05, 0.92, f"R² = {R2:.4f}", transform=ax2b.transAxes, fontsize=9,
+          bbox=dict(boxstyle="round", fc="lightyellow", ec="orange", alpha=0.9))
+
+# ── 2c. Residual Time Series ───────────────────────────────────
+ax2c = fig2.add_subplot(gs2[1, 1])
+ax2c.plot(tanggal, y_residual, color=WARNA_RESID, linewidth=1.2, alpha=0.8)
+ax2c.fill_between(tanggal, 0, y_residual, where=~np.isnan(y_residual),
+                  alpha=0.2, color=WARNA_RESID)
+ax2c.axhline(0, color="black", linewidth=1.0, linestyle="-")
+# Confidence band ±2σ
+sigma_resid = np.nanstd(y_residual)
+ax2c.axhline(+2*sigma_resid, color="red", linewidth=1, linestyle=":",
+             label=f"+2σ ({2*sigma_resid:.1f})")
+ax2c.axhline(-2*sigma_resid, color="red", linewidth=1, linestyle=":",
+             label=f"-2σ ({-2*sigma_resid:.1f})")
+style_ax(ax2c, "Plot Residual ARIMA", xlabel="Tanggal", ylabel="Residual (kasus)")
+ax2c.legend(fontsize=8)
+
+# ── 2d. Distribusi Residual ────────────────────────────────────
+ax2d = fig2.add_subplot(gs2[2, 0])
+resid_clean = y_residual[~np.isnan(y_residual)]
+n_bins = min(30, len(resid_clean) // 5)
+ax2d.hist(resid_clean, bins=n_bins, color=WARNA_RESID, alpha=0.7,
+          edgecolor="white", density=True)
+# Overlay kurva normal
+x_norm = np.linspace(resid_clean.min(), resid_clean.max(), 200)
+mu_r, s_r = np.mean(resid_clean), np.std(resid_clean)
+ax2d.plot(x_norm, norm.pdf(x_norm, mu_r, s_r), color="red", linewidth=2,
+          label=f"Normal (μ={mu_r:.2f}, σ={s_r:.2f})")
+ax2d.axvline(0, color="black", linestyle="--", linewidth=1)
+style_ax(ax2d, "Distribusi Residual", xlabel="Residual", ylabel="Densitas")
+ax2d.legend(fontsize=8.5)
+
+# ── 2e. ACF Residual ───────────────────────────────────────────
+ax2e = fig2.add_subplot(gs2[2, 1])
+acf_resid = hitung_acf(resid_clean, n_lag_plot)
+ci_r      = 1.96 / np.sqrt(len(resid_clean))
+
+ax2e.bar(lags[1:], acf_resid[1:], color=WARNA_RESID, alpha=0.7, width=0.7)
+ax2e.axhline(0,    color="black", linewidth=0.8)
+ax2e.axhline( ci_r, color="red", linewidth=1.2, linestyle="--",
+              label=f"±95% CI (±{ci_r:.3f})")
+ax2e.axhline(-ci_r, color="red", linewidth=1.2, linestyle="--")
+style_ax(ax2e, "ACF Residual ARIMA\n(Idealnya tidak ada lag signifikan)",
+         xlabel="Lag (minggu)", ylabel="Korelasi")
+ax2e.set_xlim(-0.5, n_lag_plot + 0.5)
+ax2e.legend(fontsize=8.5)
+
+# Hitung % lag yang signifikan
+n_sig = np.sum(np.abs(acf_resid[1:]) > ci_r)
+pct_sig = n_sig / n_lag_plot * 100
+ax2e.text(0.98, 0.97, f"Lag signifikan:\n{n_sig}/{n_lag_plot} ({pct_sig:.0f}%)",
+          transform=ax2e.transAxes, fontsize=8, va="top", ha="right",
+          bbox=dict(boxstyle="round,pad=0.3",
+                    facecolor="lightyellow" if pct_sig > 20 else "lightgreen",
+                    edgecolor="orange" if pct_sig > 20 else "green", alpha=0.9))
+
+fig2.suptitle(
+    f"HASIL MODEL ARIMA({p_opt},{d_opt},{q_opt}) — Kasus TB Mingguan Kab. Bintan 2021–2024\n"
+    f"AIC = {model_terbaik['aic']} | RMSE = {RMSE:.2f} | R² = {R2:.4f} | "
+    f"MAPE = {MAPE:.2f}%",
+    fontsize=13, fontweight="bold", color="#1F4E79", y=1.01
+)
+
+fig2.savefig(OUTPUT_PLOT2, dpi=150, bbox_inches="tight", facecolor="#F8F9FA")
+plt.close(fig2)
+print(f"   ✓ Plot 2 disimpan: {OUTPUT_PLOT2}")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# BAGIAN 7 — EXPORT KE CSV
+# ─────────────────────────────────────────────────────────────────────────────
+
+print("\n[7/7] Mengekspor Dataset untuk Model Hybrid (GRU)...")
+print("─" * 65)
+
+# Susun kolom final sesuai kebutuhan fase GRU
+df_output = df[[
+    "Total_TB_Cases",
+    "ARIMA_Predicted",
+    "Residual",
+    "Total_HIV",
+    "Total_DM",
+    "Population_Density",
+]].copy()
+
+# Buang baris yang fitted value-nya NaN (awal seri)
+n_sebelum = len(df_output)
+df_output = df_output.dropna(subset=["Residual"])
+n_setelah = len(df_output)
+print(f"   Baris dibuang (awal, tidak ada fitted): {n_sebelum - n_setelah}")
+
+df_output.to_csv(OUTPUT_CSV)
+print(f"   ✓ File CSV disimpan: {OUTPUT_CSV}")
+print(f"   ✓ Jumlah baris final  : {len(df_output)}")
+print(f"   ✓ Kolom dalam output  : {list(df_output.columns)}")
+
+# Preview
+print(f"\n   PREVIEW (5 baris pertama):")
+print(df_output.head().to_string())
+print(f"\n   PREVIEW (5 baris terakhir):")
+print(df_output.tail().to_string())
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# RINGKASAN AKHIR
+# ─────────────────────────────────────────────────────────────────────────────
+
+print("\n" + "█" * 65)
+print("  PIPELINE ARIMA SELESAI ✓")
+print("█" * 65)
+print(f"""
+  FILE OUTPUT:
+    📊 {OUTPUT_PLOT1}
+    📊 {OUTPUT_PLOT2}
+    📁 {OUTPUT_CSV}
+
+  RINGKASAN MODEL:
+    Model Terpilih : ARIMA({p_opt}, {d_opt}, {q_opt})
+    ADF p-value    : {hasil_adf_orig['pvalue']} {'(Stasioner ✅)' if hasil_adf_orig['pvalue'] < 0.05 else '(Non-stasioner ❌)'}
+    AIC            : {model_terbaik['aic']}
+    R²             : {R2:.4f}
+    MAPE           : {MAPE:.2f}%
+    RMSE           : {RMSE:.2f} kasus/minggu
+
+  CATATAN UNTUK FASE GRU:
+    → Kolom 'Residual' di CSV merupakan target utama GRU.
+    → GRU akan belajar pola NON-LINEAR yang tersisa dari ARIMA.
+    → Prediksi Hybrid = Prediksi_ARIMA + Prediksi_GRU(Residual)
+    → Kolom 'Total_HIV', 'Total_DM', 'Population_Density' adalah
+      variabel eksogen (fitur tambahan) untuk model multivariate.
+""")

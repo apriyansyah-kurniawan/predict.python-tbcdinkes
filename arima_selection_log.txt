@@ -1,0 +1,38 @@
+
+=============== ARIMA MINGGUAN TB BINTAN ===============
+File Sumber                 : Final_Dataset_TB_Bintan_Weekly.xlsx
+Total dataset               : 210 minggu
+Data training seleksi (80%) : 168 minggu
+Rentang training            : 2021-01-03 s/d 2024-03-17
+Model terbaik (AIC)         : ARIMA(2, 1, 4)
+AIC                         : 1785.7525
+Ringkasan model:
+
+                               SARIMAX Results                                
+==============================================================================
+Dep. Variable:                      y   No. Observations:                  168
+Model:                 ARIMA(2, 1, 4)   Log Likelihood                -885.876
+Date:                Mon, 30 Nov 2026   AIC                           1785.752
+Time:                        14:28:00   BIC                           1807.578
+Sample:                             0   HQIC                          1794.611
+                                - 168                                         
+Covariance Type:                  opg                                         
+==============================================================================
+                 coef    std err          z      P>|z|      [0.025      0.975]
+------------------------------------------------------------------------------
+ar.L1          1.7460      0.029     61.067      0.000       1.690       1.802
+ar.L2         -0.9916      0.022    -44.484      0.000      -1.035      -0.948
+ma.L1         -2.6968      0.073    -36.927      0.000      -2.840      -2.554
+ma.L2          2.8296      0.164     17.260      0.000       2.508       3.151
+ma.L3         -1.2861      0.155     -8.286      0.000      -1.590      -0.982
+ma.L4          0.1815      0.064      2.848      0.004       0.057       0.306
+sigma2      2399.0465    183.179     13.097      0.000    2040.022    2758.071
+===================================================================================
+Ljung-Box (L1) (Q):                   0.21   Jarque-Bera (JB):               590.45
+Prob(Q):                              0.64   Prob(JB):                         0.00
+Heteroskedasticity (H):              72.99   Skew:                             2.03
+Prob(H) (two-sided):                  0.00   Kurtosis:                        11.27
+===================================================================================
+
+Warnings:
+[1] Covariance matrix calculated using the outer product of gradients (complex-step).
